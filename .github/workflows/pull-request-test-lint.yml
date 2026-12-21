@@ -8,15 +8,17 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-permissions:
-  contents: write
-  pull-requests: write
-  issues: read
-
 jobs:
   test-and-lint:
     name: Typecheck & Lint
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: read
+    # Human-authored PRs only. Dependabot PRs are handled by the job below,
+    # which gets its own elevated GITHUB_TOKEN via the `permissions:` key
+    # (see that job's comment for why `pull_request_target` is NOT used).
     if: ${{ !startsWith(github.actor, 'dependabot') }}
 
     steps:
@@ -90,7 +92,7 @@ jobs:
         # --auto (rather than an immediate merge) is required here: this step
         # runs as part of the very job whose completion is the required status
         # check, so at this point in time that check is still in_progress from
-        # GitHub'"'"'s point of view and an immediate merge is always rejected by
+        # GitHub's point of view and an immediate merge is always rejected by
         # branch protection ("the base branch policy prohibits the merge").
         # --auto instead just arms auto-merge, which GitHub completes itself
         # once this job reports success a few seconds later.
@@ -98,3 +100,104 @@ jobs:
         # at the repo level) from failing this job and therefore the required
         # check itself, now that the actual code checks above already passed.
         run: gh pr merge --squash --auto --delete-branch "${{ github.event.pull_request.number }}" --repo "${{ github.repository }}"
+
+  dependabot-test-and-automerge:
+    name: Typecheck & Lint (Dependabot)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: read
+    # Dependabot PRs are opened from a branch in this same repo, but GitHub
+    # still treats them like fork PRs for token purposes: a plain
+    # `pull_request` run normally gets a read-only GITHUB_TOKEN when the
+    # actor is dependabot[bot]. GitHub's own docs document raising it back
+    # to write via the job-level `permissions:` key below, which is what
+    # lets this job merge. We deliberately do NOT use `pull_request_target`
+    # for this: it would run the workflow file from the base branch instead
+    # of the PR, which adds a base/head mismatch to reason about for no
+    # benefit here (Dependabot branches live in this repo, not a fork).
+    if: ${{ startsWith(github.actor, 'dependabot') }}
+
+    steps:
+      - name: Checkout PR branch
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          persist-credentials: false
+
+      - name: Corepack
+        run: corepack enable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: 'yarn'
+
+      - name: Install dependencies
+        run: yarn install --immutable
+
+      - name: Type-check TypeScript
+        run: yarn typecheck
+
+      - name: Run tests
+        run: yarn test
+
+      - name: Run lint
+        run: yarn lint
+
+      - name: Build for Lighthouse
+        run: yarn build
+        env:
+          NEXT_PUBLIC_SANITY_PROJECT_ID: bt0uf0q0
+          NEXT_PUBLIC_SANITY_DATASET: production
+          NEXT_PUBLIC_SANITY_API_VERSION: "2024-01-01"
+          NEXT_PUBLIC_SITE_URL: http://localhost:3000
+
+      - name: Run Lighthouse CI (desktop)
+        run: |
+          yarn start &
+          npx wait-on http://localhost:3000 --timeout 30000
+          yarn lhci
+
+      - name: Run Lighthouse CI (mobile)
+        run: npx lhci autorun --config=.lighthouserc.mobile.json
+
+      - name: Install Playwright browsers
+        run: yarn playwright install chromium --with-deps
+
+      - name: Run E2E tests
+        run: yarn e2e
+        env:
+          CI: true
+
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report-dependabot
+          path: playwright-report/
+          retention-days: 14
+
+      - name: Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@v2
+        with:
+          github-token: "${{ secrets.GITHUB_TOKEN }}"
+
+      # Only patch/minor bumps auto-merge. Majors always wait for Andrea.
+      - name: Auto-merge PR (patch/minor only)
+        if: ${{ success() && (steps.metadata.outputs.update-type == 'version-update:semver-patch' || steps.metadata.outputs.update-type == 'version-update:semver-minor') }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh pr merge --squash --auto --delete-branch "${{ github.event.pull_request.number }}" --repo "${{ github.repository }}"
+
+      - name: Flag major bump for manual review
+        if: ${{ success() && steps.metadata.outputs.update-type == 'version-update:semver-major' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr comment "${{ github.event.pull_request.number }}" --repo "${{ github.repository }}" \
+            --body "Tutti i test sono passati, ma questo è un aggiornamento **major** (${{ steps.metadata.outputs.update-type }}): non viene auto-mergiato, serve revisione manuale."
